@@ -1,4 +1,4 @@
-module github.com/hickford/git-credential-oauth
+module github.com/andrew-grechkin/git-credential-oauth
 
 go 1.23.0
 
