@@ -16,6 +16,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -29,6 +31,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"time"
 
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/endpoints"
@@ -157,6 +160,8 @@ func main() {
 	flag.BoolVar(&verbose, "verbose", false, "log debug information to stderr")
 	var device bool
 	flag.BoolVar(&device, "device", false, "instead of opening a web browser locally, print a code to enter on another device")
+	var openBrowserFlag bool
+	flag.BoolVar(&openBrowserFlag, "open-browser", false, "with -device, also open the verification URL in a local web browser")
 	var bearer bool
 	flag.BoolVar(&bearer, "bearer", false, "Prefer Bearer authentication for supported hosts")
 	flag.Usage = func() {
@@ -240,6 +245,7 @@ func main() {
 			}
 			c.Scopes = configByHost["github.com"].Scopes
 		}
+		tokenKey := ""
 		gitPath, err := exec.LookPath("git")
 		var rootNamespaceID string
 		var browser string
@@ -315,6 +321,13 @@ func main() {
 					log.Fatalln(err)
 				}
 			}
+			bytes, err = exec.Command(gitPath, "config", "--get-urlmatch", "credential.oauthTokenKey", urll).Output()
+			if err == nil {
+				tokenKey, err = evalConfigValue(string(bytes))
+				if err != nil {
+					log.Fatalln(err)
+				}
+			}
 		}
 		if c.ClientID == "" || c.Endpoint.AuthURL == "" || c.Endpoint.TokenURL == "" {
 			if looksLikeGitLab {
@@ -358,7 +371,13 @@ func main() {
 		if token == nil {
 			// Generate new token (opens browser, may require user input)
 			if device {
-				token, err = getDeviceToken(ctx, c, authCodeOptions...)
+				// the code/QR is printed to stderr; if that isn't a terminal, there's nobody to read it,
+				// so also try opening a browser.
+				stderrIsTerminal := false
+				if info, err := os.Stderr.Stat(); err == nil {
+					stderrIsTerminal = info.Mode()&os.ModeCharDevice != 0
+				}
+				token, err = getDeviceToken(ctx, c, browser, openBrowserFlag || !stderrIsTerminal, authCodeOptions...)
 			} else {
 				token, err = getToken(ctx, c, browser, authCodeOptions...)
 			}
@@ -372,13 +391,28 @@ func main() {
 		// "A capability[] directive must precede any value depending on it and these directives should be the first item announced in the protocol." https://git-scm.com/docs/git-credential
 		fmt.Println("capability[]=authtype")
 		output := make(map[string]string, 5)
+		expiry := token.Expiry
+		credential := token.AccessToken
+		if tokenKey != "" {
+			value, ok := token.Extra(tokenKey).(string)
+			if !ok {
+				log.Fatalf("token response has no string field %q, as named by credential.oauthTokenKey\n", tokenKey)
+			}
+			credential = value
+			// if the selected field decodes as a JWT, its own exp claim is authoritative for its lifetime,
+			// which can differ from the access_token's expires_in in the same token response; otherwise keep
+			// the access_token's expiry already captured above.
+			if exp, err := jwtExpiry(value); err == nil {
+				expiry = exp
+			}
+		}
 		hostSupportsBearer := host == "bitbucket.org" || host == "codeberg.org" || host == "gitea.com" || looksLikeGitea || strings.HasSuffix(host, ".googlesource.com")
 		authtypeCapable := strings.Contains(pairs["capability[]"], "authtype")
 		if bearer && hostSupportsBearer && authtypeCapable {
 			output["authtype"] = "Bearer"
-			output["credential"] = token.AccessToken
+			output["credential"] = credential
 		} else {
-			output["password"] = token.AccessToken
+			output["password"] = credential
 			if pairs["username"] == "" {
 				if host == "bitbucket.org" {
 					// https://support.atlassian.com/bitbucket-cloud/docs/use-oauth-on-bitbucket-cloud/#Cloning-a-repository-with-an-access-token
@@ -389,8 +423,8 @@ func main() {
 				}
 			}
 		}
-		if !token.Expiry.IsZero() {
-			output["password_expiry_utc"] = fmt.Sprintf("%d", token.Expiry.UTC().Unix())
+		if !expiry.IsZero() {
+			output["password_expiry_utc"] = fmt.Sprintf("%d", expiry.UTC().Unix())
 		}
 		if token.RefreshToken != "" {
 			output["oauth_refresh_token"] = token.RefreshToken
@@ -509,6 +543,48 @@ func getToken(ctx context.Context, c oauth2.Config, browser string, authCodeOpti
 	options := append([]oauth2.AuthCodeOption{oauth2.S256ChallengeOption(verifier)}, authCodeOptions...)
 	authCodeURL := c.AuthCodeURL(state, options...)
 	fmt.Fprintf(os.Stderr, "Please complete authentication in your browser...\n%s\n", authCodeURL)
+	// TODO: wait for server to start before opening browser
+	openBrowser(browser, authCodeURL)
+	query := <-queries
+	server.Close()
+	if verbose {
+		fmt.Fprintln(os.Stderr, "query:", query)
+	}
+	if query.Get("state") != state {
+		return nil, fmt.Errorf("state mismatch")
+	}
+	code := query.Get("code")
+	return c.Exchange(ctx, code, oauth2.VerifierOption(verifier))
+}
+
+func getDeviceToken(ctx context.Context, c oauth2.Config, browser string, shouldOpenBrowser bool, authCodeOptions ...oauth2.AuthCodeOption) (*oauth2.Token, error) {
+	deviceAuth, err := c.DeviceAuth(ctx, authCodeOptions...)
+	if err != nil {
+		return nil, err
+	}
+	if verbose {
+		fmt.Fprintf(os.Stderr, "%+v\n", deviceAuth)
+	}
+	if deviceAuth.VerificationURIComplete != "" {
+		fmt.Fprintf(os.Stderr, "Please scan the QR code or enter code %s at %s\n", deviceAuth.UserCode, deviceAuth.VerificationURI)
+		fmt.Fprintln(os.Stderr)
+		writeQRCode(os.Stderr, deviceAuth.VerificationURIComplete)
+	} else {
+		fmt.Fprintf(os.Stderr, "Please enter code %s at %s\n", deviceAuth.UserCode, deviceAuth.VerificationURI)
+	}
+	if shouldOpenBrowser {
+		url := deviceAuth.VerificationURIComplete
+		if url == "" {
+			url = deviceAuth.VerificationURI
+		}
+		openBrowser(browser, url)
+	}
+	return c.DeviceAccessToken(ctx, deviceAuth)
+}
+
+// openBrowser best-effort opens url in a local web browser, logging but not failing on error.
+// If browser is non-empty, it's used as the command to open the browser instead of the OS default.
+func openBrowser(browser, url string) {
 	var open string
 	var p []string
 	if browser != "" {
@@ -524,42 +600,12 @@ func getToken(ctx context.Context, c oauth2.Config, browser string, authCodeOpti
 			open = "xdg-open"
 		}
 	}
-	p = append(p, authCodeURL)
-	// TODO: wait for server to start before opening browser
+	p = append(p, url)
 	if _, err := exec.LookPath(open); err == nil {
-		err = exec.Command(open, p...).Run()
-		if err != nil {
+		if err := exec.Command(open, p...).Run(); err != nil {
 			fmt.Fprintf(os.Stderr, "Unable to open browser using '%s': %s\n", open, err)
 		}
 	}
-	query := <-queries
-	server.Close()
-	if verbose {
-		fmt.Fprintln(os.Stderr, "query:", query)
-	}
-	if query.Get("state") != state {
-		return nil, fmt.Errorf("state mismatch")
-	}
-	code := query.Get("code")
-	return c.Exchange(ctx, code, oauth2.VerifierOption(verifier))
-}
-
-func getDeviceToken(ctx context.Context, c oauth2.Config, authCodeOptions ...oauth2.AuthCodeOption) (*oauth2.Token, error) {
-	deviceAuth, err := c.DeviceAuth(ctx, authCodeOptions...)
-	if err != nil {
-		return nil, err
-	}
-	if verbose {
-		fmt.Fprintf(os.Stderr, "%+v\n", deviceAuth)
-	}
-	if deviceAuth.VerificationURIComplete != "" {
-		fmt.Fprintf(os.Stderr, "Please scan the QR code or enter code %s at %s\n", deviceAuth.UserCode, deviceAuth.VerificationURI)
-		fmt.Fprintln(os.Stderr)
-		writeQRCode(os.Stderr, deviceAuth.VerificationURIComplete)
-	} else {
-		fmt.Fprintf(os.Stderr, "Please enter code %s at %s\n", deviceAuth.UserCode, deviceAuth.VerificationURI)
-	}
-	return c.DeviceAccessToken(ctx, deviceAuth)
 }
 
 func writeQRCode(w io.Writer, data string) error {
@@ -631,6 +677,29 @@ func evalConfigValue(raw string) (string, error) {
 		return "", fmt.Errorf("evaluating config command %q: %w", script, err)
 	}
 	return out, nil
+}
+
+// jwtExpiry decodes the "exp" claim from a JWT's payload, if the given string is a JWT. A JWT's own exp is
+// authoritative for itself and can differ from the access_token's expires_in in the same token response.
+func jwtExpiry(jwt string) (time.Time, error) {
+	parts := strings.Split(jwt, ".")
+	if len(parts) != 3 {
+		return time.Time{}, fmt.Errorf("malformed JWT: expected 3 parts, got %d", len(parts))
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return time.Time{}, fmt.Errorf("decoding JWT payload: %w", err)
+	}
+	var claims struct {
+		Exp int64 `json:"exp"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return time.Time{}, fmt.Errorf("parsing JWT claims: %w", err)
+	}
+	if claims.Exp == 0 {
+		return time.Time{}, fmt.Errorf("JWT has no exp claim")
+	}
+	return time.Unix(claims.Exp, 0), nil
 }
 
 // executes script through the user's default shell and returns trimmed STDOUT.
